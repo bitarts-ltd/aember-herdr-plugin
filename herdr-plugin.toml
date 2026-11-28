@@ -1,0 +1,44 @@
+id = "bitarts.aember"
+name = "Aember"
+version = "1.0.0"
+min_herdr_version = "0.9.5"
+description = "Open a pane's files and project in Aember, and show each agent's project, changed files and unsaved files in the sidebar"
+platforms = ["macos"]
+
+[[actions]]
+id = "open"
+title = "Open in Aember"
+contexts = ["pane", "selection"]
+command = ["/bin/bash", "scripts/aember-herdr", "open"]
+
+[[actions]]
+id = "changes"
+title = "Show the agent's last change in Aember"
+contexts = ["pane"]
+command = ["/bin/bash", "scripts/aember-herdr", "changes"]
+
+[[actions]]
+id = "open-link"
+title = "Open link in Aember"
+contexts = ["pane"]
+command = ["/bin/bash", "scripts/aember-herdr", "open-link"]
+
+[[link_handlers]]
+id = "file"
+title = "Open file in Aember"
+pattern = "^file://"
+action = "open-link"
+
+[[link_handlers]]
+id = "aember"
+title = "Open in Aember"
+pattern = "^aember://"
+action = "open-link"
+
+[[events]]
+on = "pane.agent_detected"
+command = ["/bin/bash", "scripts/aember-herdr", "agent-started"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["/bin/bash", "scripts/aember-herdr", "refresh"]

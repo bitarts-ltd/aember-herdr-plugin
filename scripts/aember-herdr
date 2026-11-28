@@ -1,0 +1,374 @@
+#!/bin/bash
+# The Aember plugin for Herdr. Herdr runs it with one argument:
+#
+#   open           Open in Aember: the selected path (path, path:line or
+#                  path:line:column, from the pane's folder) at its line,
+#                  else the pane's project.
+#   open-link      A Control-clicked file:// or aember:// link.
+#   changes        Opens the last change the pane's agent made, in
+#                  Aember's History.
+#   agent-started  When Herdr detects an agent in a pane: opens the
+#                  pane's project in Aember, behind Herdr, if it is in
+#                  Aember's Open Recent, then refreshes the pane's row.
+#   refresh        When an agent's status changes: shows on the pane's
+#                  sidebar row the project open in Aember, the files the
+#                  agent changed through Aember and the unsaved files.
+#
+# It talks only to Aember's server on 127.0.0.1, found through the file
+# Aember writes while the server runs, and to Herdr's own CLI. When
+# Aember isn't running, open and open-link still open Aember, and the
+# rest do nothing but clear the pane's row.
+
+command=${1:-}
+herdr=${HERDR_BIN_PATH:-herdr}
+discovery="${AEMBER_HERDR_DISCOVERY:-$HOME/Library/Application Support/Aember/mcp-server.json}"
+aember_tool=${AEMBER_HERDR_TOOL:-/usr/local/bin/aember}
+opener=${AEMBER_HERDR_OPEN:-/usr/bin/open}
+bundle_id='us.bitarts.Aember'
+source_id='bitarts.aember'
+# How long the sidebar facts last without a refresh, so they go when
+# Aember quits
+ttl_ms=900000
+
+# Options, as key=value lines in config in the plugin's config folder
+# (herdr plugin config-dir bitarts.aember)
+open_projects=on
+sidebar=on
+state_labels=on
+aember_app=
+config="${HERDR_PLUGIN_CONFIG_DIR:-}/config"
+if [ -n "${HERDR_PLUGIN_CONFIG_DIR:-}" ] && [ -f "$config" ]; then
+    while IFS='=' read -r key value; do
+        value=${value%\"}
+        value=${value#\"}
+        case $key in
+            open_projects | sidebar | state_labels | aember_app) printf -v "$key" '%s' "$value" ;;
+        esac
+    done < "$config"
+fi
+
+# MARK: - Helpers
+
+json_get() {
+    # A value from the JSON on stdin, by key path (result.pane.cwd); an
+    # array or object gives its count; nothing when missing or null
+    /usr/bin/plutil -extract "$1" raw -o - - 2> /dev/null
+}
+
+json_string() {
+    # A string as a JSON string
+    local text=${1//\\/\\\\}
+    text=${text//\"/\\\"}
+    printf '"%s"' "$text"
+}
+
+encode() {
+    # Percent-encodes a URL query value
+    local LC_ALL=C text=$1 out='' c i
+    for ((i = 0; i < ${#text}; i++)); do
+        c=${text:i:1}
+        case $c in
+            [a-zA-Z0-9.~_/-]) out+=$c ;;
+            *)
+                printf -v c '%%%02X' "'$c"
+                out+=$c
+                ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+decode() {
+    # Decodes a URL's percent escapes
+    local text=${1//\\/\\\\}
+    printf '%b' "${text//%/\\x}"
+}
+
+notify() {
+    # Tells the user something in a Herdr notification
+    "$herdr" notification show Aember --body "$1" > /dev/null 2>&1
+}
+
+discover() {
+    # The running server's port and token, if its file is current
+    port=''
+    token=''
+    [ -f "$discovery" ] || return 1
+    local pid
+    pid=$(/usr/bin/plutil -extract pid raw -o - "$discovery" 2> /dev/null)
+    [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null || return 1
+    port=$(/usr/bin/plutil -extract port raw -o - "$discovery" 2> /dev/null)
+    token=$(/usr/bin/plutil -extract token raw -o - "$discovery" 2> /dev/null)
+    [ -n "$port" ]
+}
+
+aember() {
+    # A request to Aember's server: method, path and, for POST, a JSON
+    # body. Prints the answer
+    local header=()
+    # The token goes in a header file, not the command line
+    exec 3< <(printf 'Authorization: Bearer %s\n' "$token")
+    [ -n "$token" ] && header=(-H @/dev/fd/3)
+    if [ "$1" = POST ]; then
+        printf '%s' "$3" | /usr/bin/curl -sf -m 5 -H 'Content-Type: application/json' ${header[@]+"${header[@]}"} --data-binary @- "http://127.0.0.1:$port$2" 2> /dev/null
+    else
+        /usr/bin/curl -sf -m 5 ${header[@]+"${header[@]}"} "http://127.0.0.1:$port$2" 2> /dev/null
+    fi
+}
+
+open_url() {
+    # Opens an aember:// URL
+    if [ -n "$aember_app" ]; then
+        "$opener" -a "$aember_app" "$1"
+    else
+        "$opener" "$1"
+    fi
+}
+
+open_in_aember() {
+    # Opens a file at a line, or a folder as a project, in Aember
+    local path=$1 line=${2:-}
+    if [ -x "$aember_tool" ] && [ -z "$aember_app" ]; then
+        "$aember_tool" "$path${line:+:$line}" > /dev/null 2>&1 && return 0
+    fi
+    if [ -n "$line" ] || [ -f "$path" ]; then
+        open_url "aember://open?path=$(encode "$path")${line:+&line=$line}"
+    elif [ -n "$aember_app" ]; then
+        "$opener" -a "$aember_app" "$path"
+    else
+        "$opener" -b "$bundle_id" "$path"
+    fi
+}
+
+project_root() {
+    # The nearest folder at or above a folder with .git or .aember,
+    # below the home folder; else the folder itself
+    local folder=$1
+    while [ -n "$folder" ] && [ "$folder" != / ] && [ "$folder" != "$HOME" ]; do
+        if [ -e "$folder/.git" ] || [ -e "$folder/.aember" ]; then
+            printf '%s' "$folder"
+            return 0
+        fi
+        folder=$(dirname "$folder")
+    done
+    printf '%s' "$1"
+}
+
+context() {
+    # A field of the invocation's context
+    json_get "$1" <<< "${HERDR_PLUGIN_CONTEXT_JSON:-}"
+}
+
+event() {
+    # A field of the event's data
+    json_get "data.$1" <<< "${HERDR_PLUGIN_EVENT_JSON:-}"
+}
+
+pane_folder() {
+    # A pane's folder: its foreground process's, else its shell's
+    local answer folder
+    answer=$("$herdr" pane get "$1" 2> /dev/null)
+    folder=$(json_get result.pane.foreground_cwd <<< "$answer")
+    [ -n "$folder" ] || folder=$(json_get result.pane.cwd <<< "$answer")
+    printf '%s' "$folder"
+}
+
+agent_pid() {
+    # The process running in a pane's foreground: its agent
+    "$herdr" pane process-info --pane "$1" 2> /dev/null | json_get result.process_info.foreground_processes.0.pid
+}
+
+started() {
+    # When a process started, in seconds since 1970
+    local start
+    start=$(LC_ALL=C /bin/ps -o lstart= -p "$1" 2> /dev/null)
+    # Word splitting squeezes the padding before a one-digit day
+    start=$(echo $start)
+    [ -n "$start" ] && LC_ALL=C /bin/date -j -f '%a %b %d %T %Y' "$start" +%s 2> /dev/null
+}
+
+location() {
+    # Reads path, path:line or path:line:column (also path#L42) against
+    # a folder. Sets path and line; fails when no such file or folder
+    local text=$1 base=$2
+    # Whitespace, quotes and backquotes around it
+    text=$(printf '%s' "$text" | /usr/bin/sed -e 's/^[[:space:]"'\''`]*//' -e 's/[[:space:]"'\''`,;]*$//')
+    line=''
+    path=$text
+    if [[ $text =~ ^(.+):([0-9]+):([0-9]+):?$ ]]; then
+        path=${BASH_REMATCH[1]}
+        line=${BASH_REMATCH[2]}
+    elif [[ $text =~ ^(.+):([0-9]+):?$ ]]; then
+        path=${BASH_REMATCH[1]}
+        line=${BASH_REMATCH[2]}
+    elif [[ $text =~ ^(.+)#L?([0-9]+)$ ]]; then
+        path=${BASH_REMATCH[1]}
+        line=${BASH_REMATCH[2]}
+    fi
+    path=${path%:}
+    case $path in
+        "~") path=$HOME ;;
+        "~/"*) path="$HOME/${path#\~/}" ;;
+        /*) ;;
+        *) path="$base/$path" ;;
+    esac
+    if [ ! -e "$path" ] && [ -n "$line" ]; then
+        # A name that ends in digits after a colon
+        local whole=$text
+        [ "${whole#/}" = "$whole" ] && whole="$base/$whole"
+        if [ -e "$whole" ]; then
+            path=$whole
+            line=''
+        fi
+    fi
+    [ -e "$path" ]
+}
+
+link_location() {
+    # Reads a file:// URL: its path, and a line from #L42, #42 or
+    # :42 at the end. Sets path and line
+    local url=${1#file://} fragment=''
+    # A host before the path (file://localhost/...)
+    [ "${url#/}" = "$url" ] && url="/${url#*/}"
+    if [[ $url == *"#"* ]]; then
+        fragment=${url#*#}
+        url=${url%%#*}
+    fi
+    url=${url%%\?*}
+    path=$(decode "$url")
+    line=''
+    if [[ $fragment =~ ^L?([0-9]+) ]]; then
+        line=${BASH_REMATCH[1]}
+    elif [ ! -e "$path" ] && [[ $path =~ ^(.+):([0-9]+)(:[0-9]+)?$ ]] && [ -e "${BASH_REMATCH[1]}" ]; then
+        path=${BASH_REMATCH[1]}
+        line=${BASH_REMATCH[2]}
+    fi
+    [ -e "$path" ]
+}
+
+clear_row() {
+    # Takes the plugin's facts off a pane's sidebar row
+    local pane=$1 agent=$2 args
+    args=(pane report-metadata "$pane" --source "$source_id" --clear-token aember_project --clear-token aember_files --clear-token aember_unsaved)
+    if [ "$state_labels" = on ]; then
+        [ -n "$agent" ] && args+=(--agent "$agent")
+        args+=(--clear-state-labels)
+    fi
+    "$herdr" "${args[@]}" > /dev/null 2>&1
+}
+
+refresh() {
+    # Shows what Aember knows of a pane's agent on its sidebar row
+    local pane=$1 agent=$2 folder pid since query answer project name unsaved files label args
+    [ "$sidebar" = on ] && [ -n "$pane" ] || return 0
+    folder=$(pane_folder "$pane")
+    if [ -z "$folder" ] || ! discover; then
+        clear_row "$pane" "$agent"
+        return 0
+    fi
+    query="cwd=$(encode "$folder")"
+    pid=$(agent_pid "$pane")
+    if [ -n "$pid" ]; then
+        query+="&pid=$pid"
+        since=$(started "$pid")
+        [ -n "$since" ] && query+="&since=$since"
+    fi
+    answer=$(aember GET "/agents?$query")
+    project=$(json_get project <<< "$answer")
+    if [ -z "$project" ]; then
+        clear_row "$pane" "$agent"
+        return 0
+    fi
+    name=$(json_get name <<< "$answer")
+    unsaved=$(json_get unsaved <<< "$answer")
+    files=$(json_get agent.files <<< "$answer")
+    if [ -n "$files" ]; then
+        [ "$files" = 1 ] && files='1 file' || files="$files files"
+    else
+        # An agent Aember never heard from: what agents changed in the
+        # project since it started
+        files=$(json_get project_files <<< "$answer")
+        [ -n "$files" ] && files="$files files by agents"
+    fi
+    case $files in 0\ *) files='' ;; esac
+    [ "${unsaved:-0}" = 0 ] && unsaved='' || unsaved="$unsaved unsaved"
+
+    args=(pane report-metadata "$pane" --source "$source_id" --ttl-ms "$ttl_ms" --token "aember_project=$name")
+    if [ -n "$files" ]; then args+=(--token "aember_files=$files"); else args+=(--clear-token aember_files); fi
+    if [ -n "$unsaved" ]; then args+=(--token "aember_unsaved=$unsaved"); else args+=(--clear-token aember_unsaved); fi
+    if [ "$state_labels" = on ]; then
+        label="Aember: $name${files:+ · $files}${unsaved:+ · $unsaved}"
+        label=${label:0:80}
+        [ -n "$agent" ] && args+=(--agent "$agent")
+        args+=(--state-label "idle=$label" --state-label "done=$label")
+    fi
+    "$herdr" "${args[@]}" > /dev/null 2>&1
+}
+
+# MARK: - Commands
+
+case $command in
+    open)
+        pane=${HERDR_PANE_ID:-$(context focused_pane_id)}
+        folder=$(pane_folder "$pane")
+        [ -n "$folder" ] || folder=$(context focused_pane_cwd)
+        [ -n "$folder" ] || folder=$HOME
+        selected=$(context selected_text)
+        if [ -n "$selected" ]; then
+            if location "$selected" "$folder"; then
+                open_in_aember "$path" "$line"
+            else
+                notify "No file named $selected"
+            fi
+        else
+            open_in_aember "$(project_root "$folder")"
+        fi
+        ;;
+
+    open-link)
+        url=${HERDR_PLUGIN_CLICKED_URL:-$(context clicked_url)}
+        case $url in
+            aember://*) open_url "$url" ;;
+            file://*)
+                if link_location "$url"; then
+                    open_in_aember "$path" "$line"
+                else
+                    notify "No file at $(decode "${url#file://}")"
+                fi
+                ;;
+        esac
+        ;;
+
+    changes)
+        pane=${HERDR_PANE_ID:-$(context focused_pane_id)}
+        folder=$(pane_folder "$pane")
+        pid=$(agent_pid "$pane")
+        if [ -z "$folder" ] || [ -z "$pid" ] || ! discover; then
+            notify "Aember isn't running, or this pane runs no agent"
+            exit 0
+        fi
+        operation=$(aember GET "/agents?cwd=$(encode "$folder")&pid=$pid" | json_get agent.last_operation)
+        if [ -n "$operation" ]; then
+            open_url "aember://diff?operation=$(encode "$operation")"
+        else
+            notify "Aember has no changes by this agent"
+        fi
+        ;;
+
+    agent-started)
+        pane=$(event pane_id)
+        pane=${pane:-${HERDR_PANE_ID:-}}
+        agent=$(event agent)
+        if [ "$open_projects" = on ] && [ -n "$pane" ] && discover; then
+            folder=$(pane_folder "$pane")
+            [ -n "$folder" ] && aember POST /agents/session-start "{\"cwd\":$(json_string "$folder"),\"agent\":$(json_string "$agent"),\"recent_only\":true}" > /dev/null
+        fi
+        refresh "$pane" "$agent"
+        ;;
+
+    refresh)
+        pane=$(event pane_id)
+        refresh "${pane:-${HERDR_PANE_ID:-}}" "$(event agent)"
+        ;;
+esac
+exit 0
