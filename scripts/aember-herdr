@@ -21,7 +21,7 @@
 
 command=${1:-}
 herdr=${HERDR_BIN_PATH:-herdr}
-discovery="${AEMBER_HERDR_DISCOVERY:-$HOME/Library/Application Support/Aember/mcp-server.json}"
+discovery="${AEMBER_HERDR_DISCOVERY:-$HOME/Library/Application Support/Aember/agent-server.json}"
 aember_tool=${AEMBER_HERDR_TOOL:-/usr/local/bin/aember}
 opener=${AEMBER_HERDR_OPEN:-/usr/bin/open}
 bundle_id='us.bitarts.Aember'
