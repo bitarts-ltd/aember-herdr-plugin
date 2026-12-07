@@ -15,7 +15,7 @@ This plugin connects [Herdr](https://herdr.dev) to Aember:
 - A Mac with macOS 15 or later, on Apple silicon.
 - [Aember](https://aember.app/download) 1.0.6 or later, running. Opening files, projects and links is free. The sidebar, opening projects when agents start, and the agent's changes come from Aember's server, which needs a license ($15, once) or the free two-week trial.
 - [Herdr](https://herdr.dev) 0.9.5 or later.
-- For "files the agent changed": an agent whose edits Aember can tell apart, which means Claude Code with [Aember's Claude Code plugin](https://github.com/bitarts-ltd/aember-claude-plugin), or Codex, GitHub Copilot or Gemini CLI with Aember's hooks (Aember > Settings > Agents > Hooks). For other agents the row counts the files any agent changed in the project since that agent started.
+- For "files the agent changed": an agent whose edits Aember can tell apart, which means Claude Code with [Aember's Claude Code plugin](https://github.com/bitarts-ltd/aember-claude-plugin), or Codex, GitHub Copilot or Gemini CLI with Aember's hooks (Aember > Settings > Agents > Hooks). For other agents the row counts the files any agent changed in the project since that agent started. With Claude Code plugin 3.0.0 or later, or Aember's hooks installed again from a version of Aember whose History aember-server keeps, files the agent's shell commands changed (`sed -i`, a generator, `git checkout`) count too: History credits them to the agent as probably its own.
 
 ## Install
 
